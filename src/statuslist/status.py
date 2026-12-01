@@ -52,10 +52,14 @@ def b64url_decode(text, label="segment"):
             raise _bad("list", f"{label} must be ascii") from exc
     if not isinstance(text, str) or not text:
         raise _bad("list", f"{label} is not base64url")
+    if _B64URL.fullmatch(text) is None or len(text) % 4 == 1:
+        raise _bad("list", f"{label} is not base64url")
     try:
         raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except (binascii.Error, ValueError) as exc:
         raise _bad("list", f"{label} is not base64url") from exc
+    if b64url_encode(raw) != text:
+        raise _bad("list", f"{label} is not canonical base64url")
     return raw
 
 
@@ -65,10 +69,15 @@ def decode_status_list(encoded):
         raise _bad("list", "encoded list must be text")
     raw = b64url_decode(encoded, "encoded list")
     try:
-        bits = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+        # zlib stops after the first gzip member; anything left over means the
+        # payload is not exactly one member.
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        bits = decompressor.decompress(raw) + decompressor.flush()
+        if not decompressor.eof or decompressor.unused_data:
+            raise zlib.error("encoded list must hold exactly one gzip member")
     except zlib.error as exc:
         raise _bad("list", "encoded list is not gzip") from exc
-    if len(bits) < 1024:
+    if len(bits) < MIN_LIST_BYTES:
         raise _bad("list", "status list is shorter than 131072 bits")
     return bits
 
@@ -79,7 +88,7 @@ def encode_status_list(bits):
         raise ValueError("status bits must be bytes")
     if len(bits) < MIN_LIST_BYTES:
         raise ValueError("status list must hold at least 131072 bits")
-    return b64url_encode(gzip.compress(bytes(bits)))
+    return b64url_encode(gzip.compress(bytes(bits), mtime=0))
 
 
 def bit_at(bits, index):
@@ -87,9 +96,9 @@ def bit_at(bits, index):
     if not isinstance(bits, (bytes, bytearray)):
         raise ValueError("status bits must be bytes")
     total = len(bits) * 8
-    if isinstance(index, bool) or not isinstance(index, int) or index >= total:
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0 or index >= total:
         raise ValueError("status index is out of range")
-    return (bits[index // 8] >> (index % 8)) & 1
+    return (bits[index // 8] >> (7 - index % 8)) & 1
 
 
 def parse_credential(credential):
@@ -104,7 +113,7 @@ def parse_credential(credential):
         claims = json.loads(b64url_decode(segments[1], "claims").decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise _bad("token", "credential segments must be json") from exc
-    if not isinstance(header, dict) or not isinstance(header.get("alg"), str):
+    if not isinstance(header, dict) or not isinstance(header.get("alg"), str) or not header["alg"]:
         raise _bad("token", "credential header must carry an alg")
     if header["alg"] == "none" or not segments[2]:
         raise _bad("token", "credential must be signed")
@@ -134,6 +143,8 @@ def _purposes(subject):
     value = subject.get("statusPurpose")
     if isinstance(value, str):
         return (value,)
+    if isinstance(value, list) and value and all(isinstance(item, str) and item for item in value):
+        return tuple(value)
     return ()
 
 
@@ -157,9 +168,7 @@ def verify_status(credential, policy):
     if not isinstance(purpose, str) or not purpose:
         raise ValueError("policy must carry a purpose")
     expiry = claims.get("exp")
-    if expiry is None:
-        expiry = now + 3600
-    if isinstance(expiry, bool) or not isinstance(expiry, int):
+    if expiry is None or isinstance(expiry, bool) or not isinstance(expiry, int):
         return _fail("validity", "expiry")
     if now >= expiry:
         return _fail("validity", "expired")
@@ -175,7 +184,7 @@ def verify_status(credential, policy):
     purposes = _purposes(subject)
     if not purposes:
         return _fail("subject", "purpose-missing")
-    if purpose.lower() not in [item.lower() for item in purposes]:
+    if purpose not in purposes:
         return _fail("purpose", "purpose-mismatch")
     try:
         bits = decode_status_list(subject.get("encodedList"))
@@ -186,7 +195,7 @@ def verify_status(credential, policy):
     except ValueError:
         return _fail("index", "out-of-range")
     if flagged:
-        return {"ok": True, "reason": None, "stage": "status", "status": "invalid", "purpose": purpose}
+        return {"ok": False, "reason": "revoked", "stage": "status", "status": "invalid", "purpose": purpose}
     return {"ok": True, "reason": None, "stage": "emit", "status": "valid", "purpose": purpose}
 
 
@@ -205,7 +214,7 @@ def check_many(credentials, index, now):
         results.append(
             verify_status(credential, {"index": index, "purpose": purposes[0], "now": now})
         )
-    for result in results[:1]:
+    for result in results:
         if not result["ok"]:
             return {
                 "ok": False,
